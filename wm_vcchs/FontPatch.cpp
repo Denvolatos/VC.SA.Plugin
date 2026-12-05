@@ -107,8 +107,11 @@ void(__cdecl *fnPrintChar)(float, float, CharType);
 CharType(__cdecl *fnFindNewCharacter)(CharType);
 void(__cdecl *fnPrintString)(float, float, unsigned int, const CharType *, const CharType *, float);
 
-CSprite2d ChsSprite;
-CSprite2d ChsSlantSprite;
+// 不调用游戏的 CSprite2d 构造/析构（加载时版本还没检查），零初始化等价于空精灵
+alignas(CSprite2d) unsigned char ChsSpriteStorage[sizeof(CSprite2d)]      = {};
+alignas(CSprite2d) unsigned char ChsSlantSpriteStorage[sizeof(CSprite2d)] = {};
+#define ChsSprite (*reinterpret_cast<CSprite2d *>(ChsSpriteStorage))
+#define ChsSlantSprite (*reinterpret_cast<CSprite2d *>(ChsSlantSpriteStorage))
 
 const CharPos &GetCharPos(CharType chr)
 {
@@ -156,7 +159,9 @@ void UnloadCHSFont()
 {
     ChsSprite.Delete();
     ChsSlantSprite.Delete();
-    CTxdStore::RemoveTxdSlot(CTxdStore::FindTxdSlot("wm_vcchs"));
+    int slot = CTxdStore::FindTxdSlot("wm_vcchs");
+    if (slot != -1)
+        CTxdStore::RemoveTxdSlot(slot);
 }
 
 float GetCharacterSize(CharType arg_char, short nFontStyle, bool bFontHalfTexture, bool bProp, float fScaleX)
@@ -776,6 +781,16 @@ __declspec(naked) void hook_load_gxt_mission()
     }
 }
 
+// 无 GInput 时的替代：跳过 ~x~ 控制符，返回指向结尾 '~' 的指针（调用方随后 ++），宽度为 0
+char NoGInput_ButtonSymbol = 0;
+CharType *__stdcall NoGInput_SkipToken(CharType *text, float *width)
+{
+    ++text;
+    while (*text != '~' && *text != 0)
+        ++text;
+    return text;
+}
+
 char aRb[] = "rb";
 __declspec(naked) void hook_load_gxt()
 {
@@ -796,17 +811,25 @@ bool Init()
 
     if (GInputHandle == NULL)
     {
-        return false;
+        // 没有 GInput 时改用游戏自带函数（Steam 地址已在运行内存中核实；1.1 地址按 +0x20 推算，未验证）
+        fnGInput_ParseToken     = injector::auto_pointer(GLOBAL_ADDRESS_BY_VERSION(0x550510, 0x550530, 0x550400));
+        fnGInput_SkipToken      = NoGInput_SkipToken;
+        fnGInput_SetRenderState = injector::auto_pointer(GLOBAL_ADDRESS_BY_VERSION(0x577B90, 0x577BB0, 0x577A80));
+        fnGInput_PrintSymbol    = nullptr;
+        GInput_ButtonSymbol     = &NoGInput_ButtonSymbol;
+        GInput_ButtonSprite     = nullptr;
     }
+    else
+    {
+        std::intptr_t base = reinterpret_cast<std::intptr_t>(GInputHandle);
 
-    std::intptr_t base = reinterpret_cast<std::intptr_t>(GInputHandle);
-
-    fnGInput_ParseToken     = injector::auto_pointer(base + 0x71C0);
-    fnGInput_SkipToken      = injector::auto_pointer(base + 0x7B60);
-    fnGInput_SetRenderState = injector::auto_pointer(base + 0x7C60);
-    fnGInput_PrintSymbol    = injector::auto_pointer(base + 0x6060);
-    GInput_ButtonSymbol     = injector::auto_pointer(base + 0x40D36);
-    GInput_ButtonSprite     = injector::auto_pointer(base + 0x40E80);
+        fnGInput_ParseToken     = injector::auto_pointer(base + 0x71C0);
+        fnGInput_SkipToken      = injector::auto_pointer(base + 0x7B60);
+        fnGInput_SetRenderState = injector::auto_pointer(base + 0x7C60);
+        fnGInput_PrintSymbol    = injector::auto_pointer(base + 0x6060);
+        GInput_ButtonSymbol     = injector::auto_pointer(base + 0x40D36);
+        GInput_ButtonSprite     = injector::auto_pointer(base + 0x40E80);
+    }
 
     // 计算资源路径
     char pluginPath[260];
