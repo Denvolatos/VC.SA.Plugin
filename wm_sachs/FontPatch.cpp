@@ -12,6 +12,12 @@
 
 namespace FontPatch
 {
+// GTA SA Steam "newsteam r2"（2014-12-01）专用地址，运行时按实际基址换算
+static std::uintptr_t R2(std::uintptr_t a)
+{
+    return reinterpret_cast<std::uintptr_t>(GetModuleHandleA(nullptr)) - 0x400000 + a;
+}
+
 const float         scale_x_rec     = 1.0f / 16.0f;
 const float         scale_y_rec     = 1.0f / 12.8f;
 const float         scale_x_rec_chs = 1.0f / 64.0f;
@@ -53,14 +59,15 @@ struct CharPos
     unsigned char columnIndex;
 };
 
-CFontRenderState  *m_FontBuffer     = injector::auto_pointer(0xC716B0);
-FontBufferPointer *m_FontBufferIter = injector::auto_pointer(0xC716A8);
-CFontRenderState  *RenderState      = injector::auto_pointer(0xC71AA0);
+CFontRenderState  *m_FontBuffer     = injector::auto_pointer(R2(0xCD1C58));
+FontBufferPointer *m_FontBufferIter = injector::auto_pointer(R2(0xCD1C50));
+CFontRenderState  *RenderState      = injector::auto_pointer(R2(0xCD2078));
 
-CSprite2d m_ChsSprite;
+alignas(CSprite2d) unsigned char m_ChsSpriteStorage[sizeof(CSprite2d)] = {};
+#define m_ChsSprite (*reinterpret_cast<CSprite2d *>(m_ChsSpriteStorage))
 
-unsigned char(__cdecl *FindSubFontCharacter)(unsigned char, unsigned char)   = injector::auto_pointer(0x7192C0);
-void(__cdecl *RenderString)(float, float, const char *, const char *, float) = injector::auto_pointer(0x719B40);
+unsigned char(__cdecl *FindSubFontCharacter)(unsigned char, unsigned char)   = injector::auto_pointer(R2(0x736B30));
+void(__cdecl *RenderString)(float, float, const char *, const char *, float) = injector::auto_pointer(R2(0x737440));
 
 float     *GInput_SymbolWidth;
 CSprite2d *GInput_ButtonSprites;
@@ -73,17 +80,21 @@ CharPos TheTable[0x10000];
 char texturePath[MAX_PATH];
 char textPath[MAX_PATH];
 
-char aRb[] = "rb";
-__declspec(naked) void Hook_LoadGxt()
+// 读 GXT 时把文件名换成插件目录下的 wm_sachs.gxt（替换 CFileMgr::OpenFile 调用）
+void *__cdecl Hook_OpenGxt(const char *, const char *mode)
 {
-    __asm
-    {
-        pop eax;
-        inc eax;
-        push offset aRb;
-        push offset textPath;
-        jmp eax;
-    }
+    return reinterpret_cast<void *(__cdecl *)(const char *, const char *)>(R2(0x5488A0))(textPath, mode);
+}
+
+// 无 GInput 时的替代
+float NoGInput_SymbolWidth = 17.0f; // 原版按键图标宽度（r2 0x8B1B28）
+int   NoGInput_BackLength  = 3;     // 原版遇到图标回退 3 个字符（r2 0x737D47）
+char *__stdcall NoGInput_SkipToken(char *text, float *)
+{
+    ++text;
+    while (*text != '~' && *text != 0)
+        ++text;
+    return text;
 }
 
 CharPos GetCharPos(unsigned int chr)
@@ -707,22 +718,88 @@ void RenderFontBuffer()
     m_FontBufferIter->pdata = m_FontBuffer;
 }
 
+static bool s_TextureLoaded = false;
+
+void LoadChsTexture()
+{
+    if (s_TextureLoaded)
+        return;
+    s_TextureLoaded = true;
+
+    int      width, height, depth, flags;
+    RwImage *image = RtPNGImageRead(texturePath);
+    if (image == nullptr)
+        return;
+    RwImageFindRasterFormat(image, 4, &width, &height, &depth, &flags);
+    RwRaster *raster = RwRasterCreate(width, height, depth, flags);
+    RwRasterSetFromImage(raster, image);
+    RwImageDestroy(image);
+    m_ChsSprite.m_pTexture = RwTextureCreate(raster);
+}
+
+// 包住原版字体初始化（r2 0x5D7AD0，唯一调用点 0x5DADE1），之后加载中文字库贴图
+char __cdecl Hook_FontInit(char arg)
+{
+    char result = reinterpret_cast<char(__cdecl *)(char)>(R2(0x5D7AD0))(arg);
+    LoadChsTexture();
+    return result;
+}
+
+// 在插件旁写一行状态日志（wm_sachs.log），方便玩家和我们排查
+static void WriteStatus(const char *msg)
+{
+    char path[MAX_PATH];
+    GetModuleFileNameA(GetModuleHandleA("wm_sachs.asi"), path, MAX_PATH);
+    strcpy(strrchr(path, '.'), ".log");
+    if (FILE *f = fopen(path, "w"))
+    {
+        fputs(msg, f);
+        fclose(f);
+    }
+}
+
+// 版本保护：只认 Steam 2014-12-01 版（newsteam r2）。其他版本一律不改任何内存。
+static bool IsNewSteamR2()
+{
+    auto base = reinterpret_cast<const unsigned char *>(GetModuleHandleA(nullptr));
+    auto dos  = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+    auto nt   = reinterpret_cast<const IMAGE_NT_HEADERS32 *>(base + dos->e_lfanew);
+
+    if (nt->FileHeader.TimeDateStamp != 0x547CD2E9 || nt->OptionalHeader.SizeOfImage != 0x985000)
+        return false;
+
+    return *reinterpret_cast<const unsigned int *>(R2(0x858D51)) == 0x3539F633; // SilentPatch 同款 r2 特征
+}
+
 bool Init()
 {
+    if (!IsNewSteamR2())
+    {
+        WriteStatus("wm_sachs: unsupported game version, Chinese patch NOT applied.\n"
+                    "Supported: GTA San Andreas Steam (2014-12-01, newsteam r2) only.\n");
+        return false;
+    }
+
     auto GInputHandle = GetModuleHandleW(L"GInputSA.asi");
 
     if (GInputHandle == NULL)
     {
-        return false;
+        GInput_SymbolWidth    = &NoGInput_SymbolWidth;
+        GInput_ButtonSprites  = reinterpret_cast<CSprite2d *>(R2(0xCD1FFC)); // 原版按键图标数组（按编号索引）
+        GInput_ParseTokenFunc = reinterpret_cast<decltype(GInput_ParseTokenFunc)>(R2(0x736690)); // CFont::ParseToken
+        GInput_SkipToken      = NoGInput_SkipToken;
+        GInput_BackLength     = &NoGInput_BackLength;
     }
+    else
+    {
+        std::intptr_t base = reinterpret_cast<std::intptr_t>(GInputHandle);
 
-    std::intptr_t base = reinterpret_cast<std::intptr_t>(GInputHandle);
-
-    GInput_SymbolWidth    = injector::auto_pointer(base + 0x3B084).get();
-    GInput_ButtonSprites  = injector::auto_pointer(base + 0x3AD60).get();
-    GInput_ParseTokenFunc = injector::auto_pointer(base + 0x9040).get();
-    GInput_SkipToken      = injector::auto_pointer(base + 0x99C0).get();
-    GInput_BackLength     = injector::auto_pointer(base + 0x3AE60).get();
+        GInput_SymbolWidth    = injector::auto_pointer(base + 0x3B084).get();
+        GInput_ButtonSprites  = injector::auto_pointer(base + 0x3AD60).get();
+        GInput_ParseTokenFunc = injector::auto_pointer(base + 0x9040).get();
+        GInput_SkipToken      = injector::auto_pointer(base + 0x99C0).get();
+        GInput_BackLength     = injector::auto_pointer(base + 0x3AE60).get();
+    }
 
     // 计算贴图路径
     char pluginPath[MAX_PATH];
@@ -735,43 +812,20 @@ bool Init()
 
     if (!PathFileExistsA(texturePath) || !PathFileExistsA(textPath))
     {
+        WriteStatus("wm_sachs: wm_sachs\\wm_sachs.gxt or wm_sachs.png missing, Chinese patch NOT applied.\n");
         return false;
     }
 
-    //  加载贴图
-    int width, height, depth, flags;
+    // 打补丁（r2 地址均已反汇编核实）
+    injector::MakeCALL(R2(0x6CD6F9), Hook_OpenGxt); // CText::LoadMissionText
+    injector::MakeCALL(R2(0x6CDC21), Hook_OpenGxt); // CText::Load
+    injector::MemoryFill(R2(0x94278A), 0, 0x12, true); // 选项菜单里的“语言”项
 
-    RwImage *image = RtPNGImageRead(texturePath);
-    RwImageFindRasterFormat(image, 4, &width, &height, &depth, &flags);
-    RwRaster *raster = RwRasterCreate(width, height, depth, flags);
-    RwRasterSetFromImage(raster, image);
-    RwImageDestroy(image);
-    m_ChsSprite.m_pTexture = RwTextureCreate(raster);
+    injector::MakeCALL(R2(0x5DADE1), Hook_FontInit);
 
-    // 打补丁
-    injector::MakeCALL(0x69FD54, Hook_LoadGxt);
-    injector::MakeCALL(0x6A0222, Hook_LoadGxt);
-    injector::MemoryFill(0x8CFD6A, 0, 0x12, false);
-
-    injector::MakeCALL(0x47B565, GetStringWidth);
-    injector::MakeCALL(0x47B73A, GetStringWidth);
-    injector::MakeCALL(0x57A49B, GetStringWidth);
-    injector::MakeCALL(0x57FB52, GetStringWidth);
-    injector::MakeCALL(0x57FE35, GetStringWidth);
-    injector::MakeCALL(0x5814A7, GetStringWidth);
-    injector::MakeCALL(0x581512, GetStringWidth);
-    injector::MakeCALL(0x58BCCC, GetStringWidth);
-
-    injector::MakeCALL(0x71A5F1, GetNumberLines);
-    injector::MakeCALL(0x71A611, GetNumberLines);
-    injector::MakeCALL(0x71A631, GetNumberLines);
-    injector::MakeCALL(0x71A802, GetNumberLines);
-    injector::MakeCALL(0x71A834, GetNumberLines);
-
-    injector::MakeCALL(0x57BF70, RenderFontBuffer);
-    injector::MakeCALL(0x719B5D, RenderFontBuffer);
-    injector::MakeCALL(0x719F43, RenderFontBuffer);
-    injector::MakeJMP(0x71A210, RenderFontBuffer);
+    injector::MakeJMP(R2(0x737A70), GetStringWidth);   // CFont::GetStringWidth
+    injector::MakeJMP(R2(0x737B90), GetNumberLines);   // CFont::ProcessCurrentString
+    injector::MakeJMP(R2(0x737150), RenderFontBuffer); // CFont::RenderFontBuffer
 
     // 填充字符表
     TheTable[0xb0]   = {0, 0};
@@ -3745,11 +3799,11 @@ bool Init()
     TheTable[0xff1f] = {46, 24};
     TheTable[0xff5e] = {46, 25};
 
+    WriteStatus("wm_sachs: OK, Chinese patch applied (GTA SA Steam newsteam r2).\n");
     return true;
 }
 
 void Shutdown()
 {
-    m_ChsSprite.Delete();
 }
 } // namespace FontPatch
