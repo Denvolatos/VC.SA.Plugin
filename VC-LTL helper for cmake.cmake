@@ -70,13 +70,13 @@ if(NOT VC_LTL_Root)
 
     string(REGEX MATCH "[a-zA-Z]:\\\\.+\\\\" 
            FOUND_LTL 
-           ${FOUND_FILE})
+           "${FOUND_FILE}")
     if (NOT ${FOUND_LTL} STREQUAL "")
         set(VC_LTL_Root ${FOUND_LTL})
     endif()
 
     if(NOT DEFINED VC_LTL_Root) 
-        string(REGEX MATCH "\\\\\\\\.+\\\\" FOUND_LTL ${FOUND_FILE})
+        string(REGEX MATCH "\\\\\\\\.+\\\\" FOUND_LTL "${FOUND_FILE}")
         if (NOT ${FOUND_LTL} STREQUAL "")
             set(VC_LTL_Root ${FOUND_LTL})
         endif()
